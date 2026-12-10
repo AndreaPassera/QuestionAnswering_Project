@@ -860,68 +860,106 @@ def load_corpus_and_searcher(dataset_name):
 def load_reasoner_and_gate(args):
     """Load the main reasoner and the sufficiency gate."""
     from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        BitsAndBytesConfig,
+    )
 
     global MODEL
+
+    compute_dtype = torch.float16
+
+    quantization_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=compute_dtype,
+    )
 
     if args.gpt:
         if not os.getenv("CHATANYWHERE_API_KEY"):
             raise ValueError("CHATANYWHERE_API_KEY not set.")
+
         MODEL = "gpt-4o-mini"
         loaded_tokenizer = None
         loaded_model = None
+
     else:
         model_id = os.getenv("LLAMA_PATH")
         if not model_id:
             raise ValueError("LLAMA_PATH not set.")
 
-        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        loaded_tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
+        loaded_tokenizer = AutoTokenizer.from_pretrained(
+            model_id,
+            padding_side="left",
+        )
+
         if loaded_tokenizer.pad_token is None:
             loaded_tokenizer.pad_token = loaded_tokenizer.eos_token
 
+        print("[INFO] Loading 4-bit Answer Reasoner...")
+
         loaded_model = AutoModelForCausalLM.from_pretrained(
             model_id,
+            quantization_config=quantization_config,
             torch_dtype=compute_dtype,
             low_cpu_mem_usage=True,
             device_map="auto",
         )
+
         loaded_model.config.pad_token_id = loaded_tokenizer.pad_token_id
 
     suff_base_path = os.getenv("SUFF_BASE_PATH")
     if not suff_base_path:
-        raise ValueError("SUFF_BASE_PATH must be set.")
+        raise ValueError("SUFF_BASE_PATH not set.")
 
-    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     loaded_gate_tokenizer = AutoTokenizer.from_pretrained(
         suff_base_path,
         padding_side="left",
         use_fast=False,
     )
+
     if loaded_gate_tokenizer.pad_token is None:
         loaded_gate_tokenizer.pad_token = loaded_gate_tokenizer.eos_token
 
+    print("[INFO] Loading 4-bit S2G-Judge...")
+
     gate_base_model = AutoModelForCausalLM.from_pretrained(
         suff_base_path,
+        quantization_config=quantization_config,
         torch_dtype=compute_dtype,
+        low_cpu_mem_usage=True,
+        device_map="auto",
     )
 
     suff_lora_path = os.getenv("SUFF_LORA_PATH")
     if not suff_lora_path:
-        raise ValueError("SUFF_LORA_PATH must be set.")
+        raise ValueError("SUFF_LORA_PATH not set.")
 
     print(f"[INFO] Loading sufficiency LoRA from {suff_lora_path}")
-    loaded_gate_model = PeftModel.from_pretrained(gate_base_model, suff_lora_path)
+
+    loaded_gate_model = PeftModel.from_pretrained(
+        gate_base_model,
+        suff_lora_path,
+        is_trainable=False,
+    )
+
     loaded_gate_model.config.pad_token_id = loaded_gate_tokenizer.pad_token_id
 
     if args.gpt:
         loaded_gate_model = accelerator.prepare(loaded_gate_model)
     else:
-        loaded_model, loaded_gate_model = accelerator.prepare(loaded_model, loaded_gate_model)
         loaded_model.eval()
 
     loaded_gate_model.eval()
-    return loaded_tokenizer, loaded_model, loaded_gate_tokenizer, loaded_gate_model
+
+    return (
+        loaded_tokenizer,
+        loaded_model,
+        loaded_gate_tokenizer,
+        loaded_gate_model,
+    )
 
 
 def main():
