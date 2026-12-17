@@ -5,8 +5,8 @@ from sklearn.model_selection import train_test_split
 
 
 def split_dataset(test_size):
-    input_path = "data/data/original/hotpotqa_dev.csv"
-    output_dir = "data/data/modified"
+    input_path = "data/original/hotpotqa_dev.csv"
+    output_dir = "data/modified"
 
     if not os.path.exists(input_path):
         raise FileNotFoundError(f"Dataset not found: {input_path}")

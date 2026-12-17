@@ -5,6 +5,7 @@ import os
 import pickle
 import re
 import sys
+from pathlib import Path
 
 import pandas as pd
 import torch
@@ -12,7 +13,7 @@ from accelerate import Accelerator
 from openai import OpenAI
 from pyserini.search.lucene import LuceneSearcher as SimpleSearcher
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from utils.evaluation import exact_match_multiple, normalize_answer
 from utils.prompt_template import force_answer_prompt, TRIVIAQA_SELECTOR_SYSTEM_PROMPT, TRIVIAQA_FORCE_ANSWER_PROMPT, SELECTOR_SYSTEM_PROMPT, SUFF_SYSTEM_PROMPT
@@ -683,12 +684,13 @@ def main_batch(
                     continue
 
                 # NOVELTY PART
-                raw_novelty[global_index], _, _ = compute_novelty(new_raw, raw_retrieved_concat_so_far[global_index])
+                if max_turns != "adaptive":
+                    raw_novelty[global_index], _, _ = compute_novelty(new_raw, raw_retrieved_concat_so_far[global_index])
 
-                if raw_retrieved_concat_so_far[global_index]:
-                    raw_retrieved_concat_so_far[global_index] += "\n\n---\n\n" + new_raw
-                else:
-                    raw_retrieved_concat_so_far[global_index] = new_raw
+                    if raw_retrieved_concat_so_far[global_index]:
+                        raw_retrieved_concat_so_far[global_index] += "\n\n---\n\n" + new_raw
+                    else:
+                        raw_retrieved_concat_so_far[global_index] = new_raw
 
             sub_evidence_ids = concat_and_pick_sentences_batch(
                 questions=[batch_questions[i] for i in need_retrieve_idx],
@@ -709,19 +711,20 @@ def main_batch(
                 )
 
                 # NOVELTY PART BLOCK
-                # novelty of the new evidence vs. everything collected so far
-                nov, n_new, n_tot = compute_novelty(merged, evidence_context_so_far[global_index])
-                novelty_rows.append(
-                    {
-                        "ID": ids[global_index],
-                        "Turn": turn + 1,
-                        "Novelty Evidence": nov,
-                        "Novelty Raw": raw_novelty.get(global_index, 0.0),
-                        "N New Tokens Evidence": n_new,
-                        "N Tokens Evidence": n_tot,
-                        "Evidence Empty": not merged.strip(),
-                    }
-                )
+                if max_turns != "adaptive":
+                    # novelty of the new evidence vs. everything collected so far
+                    nov, n_new, n_tot = compute_novelty(merged, evidence_context_so_far[global_index])
+                    novelty_rows.append(
+                        {
+                            "ID": ids[global_index],
+                            "Turn": turn + 1,
+                            "Novelty Evidence": nov,
+                            "Novelty Raw": raw_novelty.get(global_index, 0.0),
+                            "N New Tokens Evidence": n_new,
+                            "N Tokens Evidence": n_tot,
+                            "Evidence Empty": not merged.strip(),
+                        }
+                    )
 
                 evidence_context_so_far[global_index] = append_evidence_context(
                     evidence_context_so_far[global_index],
@@ -867,6 +870,11 @@ def run_system(
         if batch_results:
             save_results_to_csv(pd.DataFrame(batch_results, columns=CSV_COLUMNS), output_file)
 
+        # NOVELTY PART BLOCK
+        if max_turns != 'adaptive':
+            novelty_file = output_file.replace(".csv", "_novelty.csv")
+            save_novelty_to_csv(batch_novelty, novelty_file)
+
     if os.path.exists(output_file):
         df = pd.read_csv(output_file)
     else:
@@ -896,16 +904,17 @@ def run_system(
     print("Generation complete.")
 
     # NOVELTY PART BLOCK
-    novelty_file = output_file.replace(".csv", "_novelty.csv")
-    if os.path.exists(novelty_file):
-        nov_df = pd.read_csv(novelty_file)
-        # skip turn 1 in your analysis: context is empty there, so novelty is 1.0 by definition
-        per_turn = nov_df.groupby("Turn")[["Novelty Evidence", "Novelty Raw"]].mean()
-        per_turn["n_examples"] = nov_df.groupby("Turn").size()
-        print(per_turn)
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write("\n===== Mean novelty per turn =====\n")
-            f.write(per_turn.to_string() + "\n")
+    if max_turns != "adaptive":
+        novelty_file = output_file.replace(".csv", "_novelty.csv")
+        if os.path.exists(novelty_file):
+            nov_df = pd.read_csv(novelty_file)
+            # skip turn 1 in your analysis: context is empty there, so novelty is 1.0 by definition
+            per_turn = nov_df.groupby("Turn")[["Novelty Evidence", "Novelty Raw"]].mean()
+            per_turn["n_examples"] = nov_df.groupby("Turn").size()
+            print(per_turn)
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write("\n===== Mean novelty per turn =====\n")
+                f.write(per_turn.to_string() + "\n")
 
 
 def parse_args():
