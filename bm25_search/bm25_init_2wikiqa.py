@@ -8,6 +8,12 @@ import sys
 
 from fullwiki_resources import build_index, save_outputs, write_jsonl
 
+REPO_ROOT_INIT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT_INIT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT_INIT))
+
+from utils.corpus_store import build_sqlite_and_pyserini_from_iter
+
 
 INITIALIZE = True
 THREADS = 8
@@ -66,6 +72,24 @@ def make_doc_id(title, paragraph_text):
     """Create a deterministic document id from title and paragraph text."""
     digest = hashlib.sha1(f"{title}\n{paragraph_text}".encode("utf-8")).hexdigest()
     return f"2wiki_{digest}"
+
+
+def iter_2wiki_ircot_documents(split_paths):
+    """Yield unique `(doc_id, title, text)` tuples across 2Wiki splits without holding all texts in RAM."""
+    seen_ids = set()
+    for split_path in split_paths:
+        with split_path.open("r", encoding="utf-8") as handle:
+            examples = json.load(handle)
+
+        logging.info("Streaming 2Wiki contexts from %s (%d examples)", split_path, len(examples))
+        for example in examples:
+            for title, paragraph_text in iter_context_documents(example):
+                doc_id = make_doc_id(title, paragraph_text)
+                if doc_id in seen_ids:
+                    continue
+                seen_ids.add(doc_id)
+                yield doc_id, title, paragraph_text
+        del examples
 
 
 def load_2wiki_ircot_corpus(split_paths):
@@ -173,35 +197,66 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=THREADS)
     parser.add_argument("--skip-index-build", action="store_true")
+    parser.add_argument(
+        "--low-ram",
+        action="store_true",
+        default=False,
+        help="Stream paragraphs directly into SQLite + Pyserini JSONL (recommended on Google Colab).",
+    )
     args = parser.parse_args()
 
     maybe_download_default_2wiki_data(args.split_paths, download_missing=args.download_missing)
     split_paths = resolve_split_paths(args.split_paths, allow_missing=args.allow_missing_splits)
-    corpus = load_2wiki_ircot_corpus(split_paths)
 
     jsonl_dir = WORK_DIR / "pyserini_corpus" / "2wikimultihopqa_ircot"
     jsonl_file = jsonl_dir / "corpus.jsonl"
     index_dir = WORK_DIR / "pyserini_index" / "2wikimultihopqa_ircot"
     corpus_dir = WORK_DIR / "corpus"
     corpus_pkl = corpus_dir / "2wiki_corpus.pkl"
+    corpus_sqlite = corpus_dir / "2wiki_corpus.sqlite"
     settings_pkl = corpus_dir / "2wiki_retriever_settings.pkl"
 
-    write_jsonl(corpus, jsonl_file)
-    if not args.skip_index_build:
-        build_index(jsonl_dir, index_dir, threads=args.threads)
-    else:
-        logging.info("Skipping index build because --skip-index-build was set.")
+    if args.low_ram:
+        num_docs = build_sqlite_and_pyserini_from_iter(
+            iter_2wiki_ircot_documents(split_paths),
+            sqlite_path=corpus_sqlite,
+            pyserini_jsonl_path=jsonl_file,
+        )
+        logging.info("Streamed %d unique 2Wiki paragraphs into %s", num_docs, corpus_sqlite)
+        if not args.skip_index_build:
+            build_index(jsonl_dir, index_dir, threads=args.threads)
+        else:
+            logging.info("Skipping index build because --skip-index-build was set.")
 
-    save_outputs(
-        corpus,
-        corpus_pkl,
-        settings_pkl,
-        index_dir=index_dir,
-        k1=K1,
-        b=B,
-        source="ircot_2wikimultihopqa_context_union",
-    )
-    logging.info("2Wiki retrieval resources ready: %s / %s", corpus_pkl, settings_pkl)
+        save_outputs(
+            corpus=None,
+            corpus_pkl=corpus_pkl,
+            settings_pkl=settings_pkl,
+            index_dir=index_dir,
+            k1=K1,
+            b=B,
+            source="ircot_2wikimultihopqa_context_union",
+            corpus_sqlite=corpus_sqlite,
+        )
+        logging.info("2Wiki low-RAM retrieval resources ready: %s / %s", corpus_sqlite, settings_pkl)
+    else:
+        corpus = load_2wiki_ircot_corpus(split_paths)
+        write_jsonl(corpus, jsonl_file)
+        if not args.skip_index_build:
+            build_index(jsonl_dir, index_dir, threads=args.threads)
+        else:
+            logging.info("Skipping index build because --skip-index-build was set.")
+
+        save_outputs(
+            corpus,
+            corpus_pkl,
+            settings_pkl,
+            index_dir=index_dir,
+            k1=K1,
+            b=B,
+            source="ircot_2wikimultihopqa_context_union",
+        )
+        logging.info("2Wiki retrieval resources ready: %s / %s", corpus_pkl, settings_pkl)
 
 
 if __name__ == "__main__":

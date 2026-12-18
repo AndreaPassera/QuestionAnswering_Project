@@ -3,8 +3,14 @@ import hashlib
 import logging
 import pathlib
 import re
+import sys
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from fullwiki_resources import build_index, save_outputs, write_jsonl
+from utils.corpus_store import build_sqlite_and_pyserini_from_iter
 
 
 THREADS = 8
@@ -199,6 +205,68 @@ def resolve_available_splits(config_name, requested_splits, allow_missing):
     return selected
 
 
+def iter_triviaqa_union_chunks(
+    config_name,
+    splits,
+    chunk_max_chars,
+    chunk_overlap_sentences,
+    streaming=True,
+    log_every=5000,
+):
+    """Stream unique `(doc_id, title, chunk_text)` tuples using 20-byte SHA-1 hashes for low-RAM deduplication."""
+    load_dataset, _ = load_dataset_modules()
+
+    seen_page_hashes = set()
+    seen_chunk_hashes = set()
+    source_pages = 0
+    unique_chunks = 0
+
+    for split in splits:
+        dataset = load_dataset(
+            "mandarjoshi/trivia_qa",
+            config_name,
+            split=split,
+            streaming=streaming,
+        )
+        logging.info("Streaming TriviaQA split `%s` (streaming=%s)", split, streaming)
+
+        for idx, example in enumerate(dataset, start=1):
+            for title, text in iter_triviaqa_documents(example):
+                page_digest = hashlib.sha1(f"{title}\n{text}".encode("utf-8")).digest()
+                if page_digest in seen_page_hashes:
+                    continue
+                seen_page_hashes.add(page_digest)
+                source_pages += 1
+
+                chunks = split_text_into_chunks(
+                    text,
+                    max_chars=chunk_max_chars,
+                    overlap_sentences=chunk_overlap_sentences,
+                )
+                for chunk_text in chunks:
+                    chunk_digest = hashlib.sha1(f"{title}\n{chunk_text}".encode("utf-8")).digest()
+                    if chunk_digest in seen_chunk_hashes:
+                        continue
+                    seen_chunk_hashes.add(chunk_digest)
+                    unique_chunks += 1
+                    yield f"triviaqa_{chunk_digest.hex()}", title, chunk_text
+
+            if log_every and idx % log_every == 0:
+                logging.info(
+                    "  [%s] processed %d examples -> %d unique pages, %d unique chunks",
+                    split,
+                    idx,
+                    source_pages,
+                    unique_chunks,
+                )
+
+    logging.info(
+        "Streamed TriviaQA chunked corpus: %d source pages, %d unique chunks",
+        source_pages,
+        unique_chunks,
+    )
+
+
 def load_triviaqa_union_corpus(config_name, splits, chunk_max_chars, chunk_overlap_sentences):
     """Build the TriviaQA corpus from the union of chunked passages attached to all selected splits."""
     load_dataset, _ = load_dataset_modules()
@@ -273,18 +341,26 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=THREADS)
     parser.add_argument("--skip-index-build", action="store_true")
+    parser.add_argument(
+        "--low-ram",
+        action="store_true",
+        default=False,
+        help="Stream chunks directly into SQLite + Pyserini JSONL (recommended on Google Colab).",
+    )
+    parser.add_argument(
+        "--streaming",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream HuggingFace dataset splits over HTTP instead of downloading the full archive (default: True when --low-ram is set).",
+    )
     args = parser.parse_args()
+
+    use_streaming = args.low_ram if args.streaming is None else bool(args.streaming)
 
     splits = resolve_available_splits(
         config_name=args.config_name,
         requested_splits=args.splits,
         allow_missing=args.allow_missing_splits,
-    )
-    corpus = load_triviaqa_union_corpus(
-        config_name=args.config_name,
-        splits=splits,
-        chunk_max_chars=args.chunk_max_chars,
-        chunk_overlap_sentences=args.chunk_overlap_sentences,
     )
 
     jsonl_dir = WORK_DIR / "pyserini_corpus" / "triviaqa_union"
@@ -292,24 +368,61 @@ def main():
     index_dir = WORK_DIR / "pyserini_index" / "triviaqa_union"
     corpus_dir = WORK_DIR / "corpus"
     corpus_pkl = corpus_dir / "triviaqa_corpus.pkl"
+    corpus_sqlite = corpus_dir / "triviaqa_corpus.sqlite"
     settings_pkl = corpus_dir / "triviaqa_retriever_settings.pkl"
 
-    write_jsonl(corpus, jsonl_file)
-    if not args.skip_index_build:
-        build_index(jsonl_dir, index_dir, threads=args.threads)
-    else:
-        logging.info("Skipping index build because --skip-index-build was set.")
+    if args.low_ram:
+        num_docs = build_sqlite_and_pyserini_from_iter(
+            iter_triviaqa_union_chunks(
+                config_name=args.config_name,
+                splits=splits,
+                chunk_max_chars=args.chunk_max_chars,
+                chunk_overlap_sentences=args.chunk_overlap_sentences,
+                streaming=use_streaming,
+            ),
+            sqlite_path=corpus_sqlite,
+            pyserini_jsonl_path=jsonl_file,
+        )
+        logging.info("Streamed %d unique TriviaQA chunks into %s", num_docs, corpus_sqlite)
+        if not args.skip_index_build:
+            build_index(jsonl_dir, index_dir, threads=args.threads)
+        else:
+            logging.info("Skipping index build because --skip-index-build was set.")
 
-    save_outputs(
-        corpus,
-        corpus_pkl,
-        settings_pkl,
-        index_dir=index_dir,
-        k1=K1,
-        b=B,
-        source="triviaqa_entity_pages_search_results_chunked_union",
-    )
-    logging.info("TriviaQA retrieval resources ready: %s / %s", corpus_pkl, settings_pkl)
+        save_outputs(
+            corpus=None,
+            corpus_pkl=corpus_pkl,
+            settings_pkl=settings_pkl,
+            index_dir=index_dir,
+            k1=K1,
+            b=B,
+            source="triviaqa_entity_pages_search_results_chunked_union",
+            corpus_sqlite=corpus_sqlite,
+        )
+        logging.info("TriviaQA low-RAM retrieval resources ready: %s / %s", corpus_sqlite, settings_pkl)
+    else:
+        corpus = load_triviaqa_union_corpus(
+            config_name=args.config_name,
+            splits=splits,
+            chunk_max_chars=args.chunk_max_chars,
+            chunk_overlap_sentences=args.chunk_overlap_sentences,
+        )
+        write_jsonl(corpus, jsonl_file)
+        if not args.skip_index_build:
+            build_index(jsonl_dir, index_dir, threads=args.threads)
+        else:
+            logging.info("Skipping index build because --skip-index-build was set.")
+
+        save_outputs(
+            corpus,
+            corpus_pkl,
+            settings_pkl,
+            index_dir=index_dir,
+            k1=K1,
+            b=B,
+            source="triviaqa_entity_pages_search_results_chunked_union",
+        )
+        logging.info("TriviaQA retrieval resources ready: %s / %s", corpus_pkl, settings_pkl)
 
 
 if __name__ == "__main__":

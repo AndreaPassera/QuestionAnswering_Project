@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Environment / secrets
+.env
+.env.*
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Generated datasets and raw downloads (keep data/hotpotqa_lora/)
+data/original/
+data/2WikiMultiHopQA/
+
+# Generated BM25 / E5 corpora, indexes, and caches
+bm25_search/datasets/
+bm25_search/pyserini_corpus/
+bm25_search/pyserini_index/
+bm25_search/corpus/
+
+# Experiment outputs and training artifacts (keep LoraCheckpoint/)
+predictions/
+logs/
+nohup_logs/
+supervision/
+checkpoints/
+bash_scripts/
+
+# Large binary / archive files
+*.sqlite
+*.db
+*.pkl
+*.faiss
+*.npy
+*.tar
+*.tar.gz
+*.zip
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

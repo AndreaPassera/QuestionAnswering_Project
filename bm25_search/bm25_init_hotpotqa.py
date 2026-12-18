@@ -16,6 +16,11 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=THREADS)
     parser.add_argument("--skip-index-build", action="store_true")
+    parser.add_argument(
+        "--low-ram",
+        action="store_true",
+        help="Stream BEIR corpus.jsonl into SQLite instead of loading corpus.pkl in RAM (for Colab).",
+    )
     args = parser.parse_args()
 
     prepare_fullwiki_resources(
@@ -26,7 +31,8 @@ def main():
         initialize=not args.skip_index_build,
         threads=args.threads,
         k1=K1,
-        b=B
+        b=B,
+        low_ram=args.low_ram,
     )
 
 

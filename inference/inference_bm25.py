@@ -5,6 +5,7 @@ import os
 import pickle
 import re
 import sys
+import time
 
 import pandas as pd
 import torch
@@ -23,6 +24,22 @@ from utils.text_processing import (
     safe_literal_eval,
 )
 from utils.corpus_selection import get_bm25_resource_paths, infer_dataset_name
+from utils.corpus_store import SQLiteCorpus
+from utils.multiquery_rrf import (
+    bm25_multiquery_rrf_search_batch,
+    build_queries_batch,
+    build_queries_batch_v2,
+)
+from utils.sbert_sentence_filter import (
+    DEFAULT_SBERT_MODEL,
+    filter_and_order_sentences_sbert,
+    get_sbert_encoder,
+)
+
+try:
+    from tqdm import tqdm as _tqdm
+except Exception:
+    _tqdm = None
 
 try:
     import pysbd
@@ -51,7 +68,23 @@ CSV_COLUMNS = [
     "Gold Retrieved Docs",
     "Retrieved Titles So Far",
     "Correct Retrieval",
+    "Retrieval Queries",
 ]
+
+MQ_VERSION_ALIASES = {
+    "unweighted": "unweighted",
+    "anchor_weighted": "anchor_weighted",
+    "consensus_gated": "consensus_gated",
+    "v1": "unweighted",
+    "v2": "anchor_weighted",
+    "v3": "consensus_gated",
+}
+
+MQ_VERSION_DEFAULTS = {
+    "unweighted": {"max_queries": 4, "rrf_k": 60, "rrf_candidate_k": 50, "rrf_anchor_weight": 1.0, "rrf_anchor_protect": 0},
+    "anchor_weighted": {"max_queries": 4, "rrf_k": 10, "rrf_candidate_k": 20, "rrf_anchor_weight": 2.0, "rrf_anchor_protect": 0},
+    "consensus_gated": {"max_queries": 4, "rrf_k": 10, "rrf_candidate_k": 20, "rrf_anchor_weight": 2.0, "rrf_anchor_protect": 5},
+}
 
 accelerator = None
 tokenizer = None
@@ -166,12 +199,12 @@ def call_reasoner_batch(
         ]
 
     if gpt:
-        api_key = os.environ.get("OPENAI_API_KEY")
+        api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("CHATANYWHERE_API_KEY")
         if not api_key:
             raise RuntimeError("Please set OPENAI_API_KEY.")
 
         client = OpenAI(
-            base_url="https://api.openai.com/v1",
+            base_url=os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1",
             api_key=api_key,
         )
 
@@ -191,23 +224,28 @@ def call_reasoner_batch(
         tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
         for msgs in messages
     ]
+    model_device = getattr(model, "device", accelerator.device)
     inputs = tokenizer(
         prompts,
         padding=True,
         truncation=True,
         return_tensors="pt",
-    ).to(accelerator.device)
+    ).to(model_device)
+
+    gen_kwargs = {
+        "input_ids": inputs["input_ids"],
+        "attention_mask": inputs["attention_mask"],
+        "max_new_tokens": max_new_tokens,
+        "eos_token_id": tokenizer.eos_token_id,
+        "pad_token_id": tokenizer.pad_token_id,
+        "do_sample": do_sample,
+    }
+    if do_sample:
+        gen_kwargs["temperature"] = temperature
+        gen_kwargs["top_p"] = top_p
 
     with torch.no_grad():
-        generated = model.generate(
-            input_ids=inputs["input_ids"],
-            attention_mask=inputs["attention_mask"],
-            max_new_tokens=max_new_tokens,
-            eos_token_id=tokenizer.eos_token_id,
-            do_sample=do_sample,
-            temperature=temperature,
-            top_p=top_p,
-        )
+        generated = model.generate(**gen_kwargs)
 
     prompt_len = inputs["input_ids"].shape[1]
     generated_ids = generated[:, prompt_len:]
@@ -283,18 +321,20 @@ def call_suff_gate_batch(questions, evidence_contexts, gate_model_obj, gate_toke
         gate_tokenizer_obj.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
         for msgs in messages_batch
     ]
+    gate_device = getattr(gate_model_obj, "device", accelerator.device)
     inputs = gate_tokenizer_obj(
         prompts,
         padding=True,
         truncation=True,
         return_tensors="pt",
-    ).to(accelerator.device)
+    ).to(gate_device)
 
     with torch.no_grad():
         outputs = gate_model_obj.generate(
             input_ids=inputs["input_ids"],
             attention_mask=inputs["attention_mask"],
             max_new_tokens=max_new_tokens,
+            pad_token_id=gate_tokenizer_obj.pad_token_id,
             do_sample=False,
         )
 
@@ -384,6 +424,12 @@ def concat_and_pick_sentences_batch(
     gpt=False,
     return_top_k=6,
     max_sents_per_doc=40,
+    use_sbert_sent_filter=False,
+    sbert_model=DEFAULT_SBERT_MODEL,
+    sbert_top_sentences=36,
+    sbert_order="doc_max",
+    sbert_min_per_doc=1,
+    timing_stats=None,
 ):
     """Select sentence-level evidence from retrieved documents."""
     tasks = []
@@ -412,6 +458,24 @@ def concat_and_pick_sentences_batch(
             tasks.append(None)
             index_maps.append({})
             continue
+
+        if use_sbert_sent_filter:
+            t_sbert_start = time.perf_counter()
+            sentences = filter_and_order_sentences_sbert(
+                question=question,
+                missing_facts=missing_facts,
+                sentences=sentences,
+                top_k=sbert_top_sentences,
+                min_per_doc=sbert_min_per_doc,
+                order=sbert_order,
+                model_name=sbert_model,
+                include_title=True,
+            )
+            if timing_stats is not None:
+                timing_stats["sbert_filter_seconds"] = (
+                    timing_stats.get("sbert_filter_seconds", 0.0)
+                    + (time.perf_counter() - t_sbert_start)
+                )
 
         numbered_lines = []
         id_map = {}
@@ -527,12 +591,16 @@ def update_task_with_evidence(task_content: str, query: str, evidence_block: str
 
 
 def save_results_to_csv(df: pd.DataFrame, filename: str):
-    """Append results to CSV with a stable column order."""
-    df = df.reindex(columns=CSV_COLUMNS)
+    """Append results to CSV with a stable column order (aligned to an existing file's header)."""
     if not os.path.isfile(filename):
-        df.to_csv(filename, index=False)
-    else:
-        df.to_csv(filename, mode="a", header=False, index=False)
+        df.reindex(columns=CSV_COLUMNS).to_csv(filename, index=False)
+        return
+
+    try:
+        existing_columns = list(pd.read_csv(filename, nrows=0).columns)
+    except Exception:
+        existing_columns = CSV_COLUMNS
+    df.reindex(columns=existing_columns).to_csv(filename, mode="a", header=False, index=False)
 
 
 def _load_gold_answers(row):
@@ -567,6 +635,23 @@ def main_batch(
     remove_repeat_docs,
     batch_questions=None,
     write_csv=True,
+    timing_stats=None,
+    use_multiquery_rrf=False,
+    multiquery_mode="structured",
+    max_queries=4,
+    rrf_k=60,
+    rrf_candidate_k=50,
+    mq_version="v1",
+    rrf_anchor_weight=1.0,
+    rrf_anchor_protect=0,
+    mq_gap_only=False,
+    rrf_title_rescore=False,
+    mq_abbrev_expand=False,
+    use_sbert_sent_filter=False,
+    sbert_model=DEFAULT_SBERT_MODEL,
+    sbert_top_sentences=36,
+    sbert_order="doc_max",
+    sbert_min_per_doc=1,
 ):
     """Run one batched multi-turn RAG loop."""
     if batch_questions is None:
@@ -595,23 +680,150 @@ def main_batch(
         done_idx = [i for i, verdict in enumerate(verdicts) if verdict or turn == max_turns]
         need_retrieve_idx = [i for i, verdict in enumerate(verdicts) if (not verdict) and turn < max_turns]
 
-        if need_retrieve_idx:
-            sub_queries = [
-                build_query_from_missing(
-                    batch_questions[i],
-                    missing_facts_list[i],
-                    dataset_name=dataset_name,
-                )
-                for i in need_retrieve_idx
-            ]
-            sub_past_doc_ids = [all_past_doc_ids[i] for i in need_retrieve_idx]
+        turn_queries = {}
 
-            sub_titles, sub_texts, sub_doc_ids = bm25_search_batch(
-                sub_queries,
-                sub_past_doc_ids,
-                k=top_docs,
-                remove_repeat_docs=remove_repeat_docs,
-            )
+        if need_retrieve_idx:
+            n_need = len(need_retrieve_idx)
+            sub_titles = [None] * n_need
+            sub_texts = [None] * n_need
+            sub_doc_ids = [None] * n_need
+            sub_queries = [None] * n_need
+
+            if use_multiquery_rrf:
+                mq_local_pos = [
+                    lp
+                    for lp, gi in enumerate(need_retrieve_idx)
+                    if (not mq_gap_only) or (turn > 0 and bool(missing_facts_list[gi]))
+                ]
+            else:
+                mq_local_pos = []
+
+            mq_local_set = set(mq_local_pos)
+            base_local_pos = [lp for lp in range(n_need) if lp not in mq_local_set]
+
+            q_elapsed = 0.0
+            ret_elapsed = 0.0
+            num_queries_exec = 0
+
+            if base_local_pos:
+                t_q_start = time.perf_counter()
+                base_queries = [
+                    build_query_from_missing(
+                        batch_questions[need_retrieve_idx[lp]],
+                        missing_facts_list[need_retrieve_idx[lp]],
+                        dataset_name=dataset_name,
+                    )
+                    for lp in base_local_pos
+                ]
+                q_elapsed += time.perf_counter() - t_q_start
+
+                base_past_ids = [all_past_doc_ids[need_retrieve_idx[lp]] for lp in base_local_pos]
+                t_ret_start = time.perf_counter()
+                b_titles, b_texts, b_doc_ids = bm25_search_batch(
+                    base_queries,
+                    base_past_ids,
+                    k=top_docs,
+                    remove_repeat_docs=remove_repeat_docs,
+                )
+                ret_elapsed += time.perf_counter() - t_ret_start
+                num_queries_exec += len(base_queries)
+
+                for idx_b, lp in enumerate(base_local_pos):
+                    gi = need_retrieve_idx[lp]
+                    sub_titles[lp] = b_titles[idx_b]
+                    sub_texts[lp] = b_texts[idx_b]
+                    sub_doc_ids[lp] = b_doc_ids[idx_b]
+                    sub_queries[lp] = base_queries[idx_b]
+                    turn_queries[gi] = [base_queries[idx_b]]
+
+            if mq_local_pos:
+                t_q_start = time.perf_counter()
+                mq_questions = [batch_questions[need_retrieve_idx[lp]] for lp in mq_local_pos]
+                mq_missing = [missing_facts_list[need_retrieve_idx[lp]] for lp in mq_local_pos]
+                mq_evidences = [evidence_context_so_far[need_retrieve_idx[lp]] for lp in mq_local_pos]
+                canonical_mq = MQ_VERSION_ALIASES.get(mq_version, mq_version)
+                is_v2_plus = canonical_mq in ("anchor_weighted", "consensus_gated")
+                is_v3 = canonical_mq == "consensus_gated"
+                mq_trusted_masks = None
+                if is_v2_plus:
+                    if is_v3:
+                        mq_query_lists, mq_query_weights, mq_trusted_masks = build_queries_batch_v2(
+                            questions=mq_questions,
+                            missing_facts_batch=mq_missing,
+                            mode=multiquery_mode,
+                            max_queries=max_queries,
+                            dataset_name=dataset_name,
+                            call_reasoner_fn=call_reasoner_batch,
+                            gpt=gpt,
+                            anchor_weight=rrf_anchor_weight,
+                            return_trusted_mask=True,
+                            abbrev_expand=mq_abbrev_expand,
+                            evidence_contexts_batch=mq_evidences,
+                        )
+                    else:
+                        mq_query_lists, mq_query_weights = build_queries_batch_v2(
+                            questions=mq_questions,
+                            missing_facts_batch=mq_missing,
+                            mode=multiquery_mode,
+                            max_queries=max_queries,
+                            dataset_name=dataset_name,
+                            call_reasoner_fn=call_reasoner_batch,
+                            gpt=gpt,
+                            anchor_weight=rrf_anchor_weight,
+                            abbrev_expand=mq_abbrev_expand,
+                            evidence_contexts_batch=mq_evidences,
+                        )
+                else:
+                    mq_query_lists = build_queries_batch(
+                        questions=mq_questions,
+                        missing_facts_batch=mq_missing,
+                        mode=multiquery_mode,
+                        max_queries=max_queries,
+                        dataset_name=dataset_name,
+                        call_reasoner_fn=call_reasoner_batch,
+                        gpt=gpt,
+                    )
+                    mq_query_weights = None
+                q_elapsed += time.perf_counter() - t_q_start
+
+                mq_past_ids = [all_past_doc_ids[need_retrieve_idx[lp]] for lp in mq_local_pos]
+                t_ret_start = time.perf_counter()
+                m_titles, m_texts, m_doc_ids = bm25_multiquery_rrf_search_batch(
+                    searcher=searcher,
+                    corpus=corpus,
+                    query_lists_batch=mq_query_lists,
+                    all_past_doc_ids=mq_past_ids,
+                    k=top_docs,
+                    remove_repeat_docs=remove_repeat_docs,
+                    rrf_k=rrf_k,
+                    rrf_candidate_k=rrf_candidate_k,
+                    query_weights_batch=mq_query_weights,
+                    anchor_protect=rrf_anchor_protect if is_v2_plus else 0,
+                    filter_aware_depth=is_v2_plus,
+                    require_consensus_or_trusted_rank1=is_v3,
+                    trusted_rank1_mask_batch=mq_trusted_masks,
+                    rescued_insert_pos=1 if is_v3 else None,
+                    title_rescore=rrf_title_rescore,
+                    questions_batch=mq_questions,
+                    missing_facts_batch=mq_missing,
+                )
+                ret_elapsed += time.perf_counter() - t_ret_start
+                num_queries_exec += sum(len(q_list) for q_list in mq_query_lists)
+
+                for idx_m, lp in enumerate(mq_local_pos):
+                    gi = need_retrieve_idx[lp]
+                    q_list = mq_query_lists[idx_m]
+                    sub_titles[lp] = m_titles[idx_m]
+                    sub_texts[lp] = m_texts[idx_m]
+                    sub_doc_ids[lp] = m_doc_ids[idx_m]
+                    sub_queries[lp] = q_list[0] if q_list else batch_questions[gi]
+                    turn_queries[gi] = list(q_list)
+
+            if timing_stats is not None:
+                timing_stats["query_gen_seconds"] += q_elapsed
+                timing_stats["retrieval_seconds"] += ret_elapsed
+                timing_stats["retrieval_question_turns"] += len(need_retrieve_idx)
+                timing_stats["total_queries_executed"] += num_queries_exec
 
             for local_index, global_index in enumerate(need_retrieve_idx):
                 for doc_id, title in zip(sub_doc_ids[local_index], sub_titles[local_index]):
@@ -637,6 +849,12 @@ def main_batch(
                 gpt=gpt,
                 return_top_k=6,
                 max_sents_per_doc=40,
+                use_sbert_sent_filter=use_sbert_sent_filter,
+                sbert_model=sbert_model,
+                sbert_top_sentences=sbert_top_sentences,
+                sbert_order=sbert_order,
+                sbert_min_per_doc=sbert_min_per_doc,
+                timing_stats=timing_stats,
             )
 
             for local_index, global_index in enumerate(need_retrieve_idx):
@@ -707,6 +925,7 @@ def main_batch(
                     "Gold Retrieved Docs": gold_retrieved_docs[i],
                     "Retrieved Titles So Far": unique_titles,
                     "Correct Retrieval": correct_retrieval,
+                    "Retrieval Queries": json.dumps(turn_queries.get(i, []), ensure_ascii=False),
                 }
             )
 
@@ -743,6 +962,24 @@ def run_system(
     remove_repeat_docs=False,
     start_index=0,
     end_index=5000,
+    resume=False,
+    backup_output_path=None,
+    use_multiquery_rrf=False,
+    multiquery_mode="structured",
+    max_queries=4,
+    rrf_k=60,
+    rrf_candidate_k=50,
+    mq_version="v1",
+    rrf_anchor_weight=1.0,
+    rrf_anchor_protect=0,
+    mq_gap_only=False,
+    rrf_title_rescore=False,
+    mq_abbrev_expand=False,
+    use_sbert_sent_filter=False,
+    sbert_model=DEFAULT_SBERT_MODEL,
+    sbert_top_sentences=36,
+    sbert_order="doc_max",
+    sbert_min_per_doc=1,
 ):
     """Run the end-to-end evaluation loop."""
     data = pd.read_csv(input_file)
@@ -757,7 +994,36 @@ def run_system(
     data = data.iloc[start:end].reset_index(drop=True)
     print(f"[Subset] Using rows [{start}, {end}) -> {len(data)} rows")
 
-    for offset in range(0, len(data), batch_size):
+    if resume and output_file and os.path.exists(output_file):
+        try:
+            existing_df = pd.read_csv(output_file, usecols=["ID"])
+            completed_ids = set(existing_df["ID"].astype(str).unique())
+            before_n = len(data)
+            data = data[~data["ID"].astype(str).isin(completed_ids)].reset_index(drop=True)
+            print(
+                f"[Resume] Skipping {before_n - len(data)} already-completed questions; "
+                f"{len(data)} remaining."
+            )
+        except Exception as exc:
+            print(f"[Resume] Warning: could not read existing {output_file} ({exc}); starting fresh.")
+
+    timing_stats = {
+        "query_gen_seconds": 0.0,
+        "retrieval_seconds": 0.0,
+        "sbert_filter_seconds": 0.0,
+        "retrieval_question_turns": 0,
+        "total_queries_executed": 0,
+    }
+    t_total_start = time.perf_counter()
+
+    offsets = list(range(0, len(data), batch_size))
+    batch_iter = (
+        _tqdm(offsets, desc="S2G-RAG batches", unit="batch")
+        if _tqdm is not None
+        else offsets
+    )
+
+    for offset in batch_iter:
         batch = data.iloc[offset : offset + batch_size]
 
         batch_ids = [row["ID"] for _, row in batch.iterrows()]
@@ -784,10 +1050,44 @@ def run_system(
             remove_repeat_docs=remove_repeat_docs,
             batch_questions=batch_questions,
             write_csv=False,
+            timing_stats=timing_stats,
+            use_multiquery_rrf=use_multiquery_rrf,
+            multiquery_mode=multiquery_mode,
+            max_queries=max_queries,
+            rrf_k=rrf_k,
+            rrf_candidate_k=rrf_candidate_k,
+            mq_version=mq_version,
+            rrf_anchor_weight=rrf_anchor_weight,
+            rrf_anchor_protect=rrf_anchor_protect,
+            mq_gap_only=mq_gap_only,
+            rrf_title_rescore=rrf_title_rescore,
+            mq_abbrev_expand=mq_abbrev_expand,
+            use_sbert_sent_filter=use_sbert_sent_filter,
+            sbert_model=sbert_model,
+            sbert_top_sentences=sbert_top_sentences,
+            sbert_order=sbert_order,
+            sbert_min_per_doc=sbert_min_per_doc,
         )
 
         if batch_results:
             save_results_to_csv(pd.DataFrame(batch_results, columns=CSV_COLUMNS), output_file)
+            if backup_output_path and os.path.exists(output_file):
+                import shutil
+
+                os.makedirs(os.path.dirname(backup_output_path) or ".", exist_ok=True)
+                shutil.copy2(output_file, backup_output_path)
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    total_elapsed = time.perf_counter() - t_total_start
+    total_ret_pipeline_s = timing_stats["query_gen_seconds"] + timing_stats["retrieval_seconds"]
+    q_turns = timing_stats["retrieval_question_turns"]
+    avg_bm25_ms = (timing_stats["retrieval_seconds"] / q_turns) * 1000.0 if q_turns > 0 else 0.0
+    avg_pipeline_ms = (total_ret_pipeline_s / q_turns) * 1000.0 if q_turns > 0 else 0.0
+    avg_queries_per_turn = (
+        timing_stats["total_queries_executed"] / q_turns if q_turns > 0 else 0.0
+    )
 
     if os.path.exists(output_file):
         df = pd.read_csv(output_file)
@@ -810,9 +1110,40 @@ def run_system(
         f.write(f"Num rows (all turns): {len(df)}\n")
         f.write(f"Num questions (final rows): {len(df_final)}\n")
         f.write(f"Batch Size: {batch_size}\n")
+        f.write(f"MultiQuery RRF: {use_multiquery_rrf}\n")
+        if use_multiquery_rrf:
+            f.write(f"MultiQuery Version: {mq_version}\n")
+            f.write(f"MultiQuery Mode: {multiquery_mode}\n")
+            f.write(f"Max Queries: {max_queries}\n")
+            f.write(f"RRF k: {rrf_k}\n")
+            f.write(f"RRF Candidate k: {rrf_candidate_k}\n")
+            f.write(f"RRF Anchor Weight: {rrf_anchor_weight}\n")
+            f.write(f"RRF Anchor Protect: {rrf_anchor_protect}\n")
+            f.write(f"MultiQuery Gap-Only (skip turn 0): {mq_gap_only}\n")
+            f.write(f"RRF Title Rescore: {rrf_title_rescore}\n")
+            f.write(f"MultiQuery Abbrev Expand: {mq_abbrev_expand}\n")
+        f.write(f"SBERT Sentence Filter: {use_sbert_sent_filter}\n")
+        if use_sbert_sent_filter:
+            f.write(f"SBERT Model: {sbert_model}\n")
+            f.write(f"SBERT Top Sentences: {sbert_top_sentences}\n")
+            f.write(f"SBERT Order: {sbert_order}\n")
+            f.write(f"SBERT Min Per Doc: {sbert_min_per_doc}\n")
         f.write(f"Correct Answer (mean): {acc:.4f}\n")
         f.write(f"Correct Retrieval (mean): {ret:.4f}\n")
         f.write(f"Average Turn: {avg_turn:.2f}\n")
+        f.write(f"Total Inference Time (s): {total_elapsed:.2f}\n")
+        f.write(f"Total Query-Gen Time (s): {timing_stats['query_gen_seconds']:.4f}\n")
+        f.write(f"Total BM25/RRF Search Time (s): {timing_stats['retrieval_seconds']:.4f}\n")
+        f.write(f"Total Retrieval Pipeline Time (s): {total_ret_pipeline_s:.4f}\n")
+        if use_sbert_sent_filter:
+            sbert_s = timing_stats.get("sbert_filter_seconds", 0.0)
+            avg_sbert_ms = (sbert_s / q_turns) * 1000.0 if q_turns > 0 else 0.0
+            f.write(f"Total SBERT Sentence-Filter Time (s): {sbert_s:.4f}\n")
+            f.write(f"Avg SBERT Sentence-Filter Latency per Question-Turn (ms): {avg_sbert_ms:.2f}\n")
+        f.write(f"Retrieval Question-Turns: {q_turns}\n")
+        f.write(f"Avg Queries per Question-Turn: {avg_queries_per_turn:.2f}\n")
+        f.write(f"Avg BM25/RRF Latency per Question-Turn (ms): {avg_bm25_ms:.2f}\n")
+        f.write(f"Avg Retrieval Pipeline Latency per Question-Turn (ms): {avg_pipeline_ms:.2f}\n")
         f.write("============================================\n")
 
     print("Generation complete.")
@@ -840,46 +1171,262 @@ def parse_args():
     parser.add_argument("--gpt", action="store_true", default=False)
     parser.add_argument("--top_docs", type=int, default=6)
     parser.add_argument("--remove_repeat_docs", action="store_true", default=False)
-    return parser.parse_args()
+    parser.add_argument(
+        "--no_4bit",
+        action="store_true",
+        default=False,
+        help="Disable default 4-bit NF4 quantization (use full FP16/BF16 on GPUs with >=24GB VRAM).",
+    )
+    parser.add_argument(
+        "--reasoner_4bit",
+        action="store_true",
+        default=True,
+        help="Load the local Reasoner/Selector LLM in 4-bit NF4 (enabled by default for Colab T4 compatibility).",
+    )
+    parser.add_argument(
+        "--gate_4bit",
+        action="store_true",
+        default=True,
+        help="Load the S2G-Judge base model in 4-bit NF4 (enabled by default for Colab T4 compatibility).",
+    )
+    parser.add_argument(
+        "--use_sqlite_corpus",
+        action="store_true",
+        default=False,
+        help="Force loading the SQLite corpus store instead of corpus.pkl to save CPU RAM.",
+    )
+    parser.add_argument(
+        "--corpus_sqlite_path",
+        type=str,
+        default=None,
+        help="Optional explicit path to a SQLite corpus database.",
+    )
+    parser.add_argument(
+        "--index_dir",
+        type=str,
+        default=None,
+        help="Optional explicit path to the Pyserini Lucene index directory.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Skip question IDs already present in --output_path and append remaining ones.",
+    )
+    parser.add_argument(
+        "--backup_output_path",
+        type=str,
+        default=None,
+        help="Optional mirror path (e.g. on Google Drive) updated after every completed batch.",
+    )
+    parser.add_argument(
+        "--use_multiquery_rrf",
+        action="store_true",
+        default=False,
+        help="Enable multi-query BM25 retrieval with Reciprocal Rank Fusion (RRF).",
+    )
+    parser.add_argument(
+        "--multiquery_mode",
+        type=str,
+        choices=["structured", "llm", "hybrid", "dmqr"],
+        default="structured",
+        help="Auxiliary query generator: structured (rule-based), llm, hybrid, or dmqr (evidence-aware KWR/CCE/PAR).",
+    )
+    parser.add_argument(
+        "--mq_version",
+        type=str,
+        choices=["unweighted", "anchor_weighted", "consensus_gated", "v1", "v2", "v3"],
+        default="unweighted",
+        help=(
+            "Multi-query RRF strategy: "
+            "unweighted (alias v1) = uniform RRF; "
+            "anchor_weighted (alias v2) = anchor-weighted, entity-aware, noise-filtered RRF; "
+            "consensus_gated (alias v3) = gap-only + selective consensus/trusted-rank1 gate (protect=5) + Doc #2 placement."
+        ),
+    )
+    parser.add_argument(
+        "--max_queries",
+        type=int,
+        default=None,
+        help="Max queries per retrieval turn (including baseline anchor). Default: 4.",
+    )
+    parser.add_argument(
+        "--rrf_k",
+        type=int,
+        default=None,
+        help="Reciprocal Rank Fusion constant k. Default: 60 (unweighted) / 10 (anchor_weighted, consensus_gated).",
+    )
+    parser.add_argument(
+        "--rrf_candidate_k",
+        type=int,
+        default=None,
+        help="BM25 candidates per query before RRF. Default: 50 (unweighted) / 20 (anchor_weighted, consensus_gated).",
+    )
+    parser.add_argument(
+        "--rrf_anchor_weight",
+        type=float,
+        default=None,
+        help="RRF weight of query #0 (baseline anchor query). Default: 2.0.",
+    )
+    parser.add_argument(
+        "--rrf_anchor_protect",
+        type=int,
+        default=None,
+        help="Always keep top-N baseline anchor docs before RRF fills remaining slots. Default: 0 (anchor_weighted) / 5 (consensus_gated).",
+    )
+    parser.add_argument(
+        "--mq_gap_only",
+        action="store_true",
+        default=False,
+        help=(
+            "Activate Multi-Query + RRF only on turn >= 1 when S2G-Judge has emitted non-empty gap items "
+            "(uses baseline single-query retrieval on initial turn 0)."
+        ),
+    )
+    parser.add_argument(
+        "--rrf_title_rescore",
+        action="store_true",
+        default=False,
+        help=(
+            "Zero-reindex title-aware post-rescoring of RRF candidates "
+            "(demotes Wikipedia disambiguation/list pages and boosts exact multi-token entity title matches)."
+        ),
+    )
+    parser.add_argument(
+        "--mq_abbrev_expand",
+        action="store_true",
+        default=False,
+        help=(
+            "Expand/contract common Wikipedia QA abbreviations (e.g. U.S. <-> United States, "
+            "WWII <-> World War II) in structured and LLM auxiliary queries."
+        ),
+    )
+    parser.add_argument(
+        "--use_sbert_sent_filter",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable Sentence-BERT (all-MiniLM-L6-v2) sentence-level semantic pre-ranking and filtering "
+            "before the 4-bit LLM Sentence Selector."
+        ),
+    )
+    parser.add_argument(
+        "--sbert_model",
+        type=str,
+        default=DEFAULT_SBERT_MODEL,
+        help=f"HuggingFace model ID for SBERT sentence filtering. Default: {DEFAULT_SBERT_MODEL}.",
+    )
+    parser.add_argument(
+        "--sbert_top_sentences",
+        type=int,
+        default=36,
+        help="Max candidate sentences passed to the LLM Sentence Selector after SBERT filtering. Default: 36.",
+    )
+    parser.add_argument(
+        "--sbert_order",
+        type=str,
+        choices=["doc_max", "sentence"],
+        default="doc_max",
+        help=(
+            "Ordering strategy for SBERT-filtered sentences: "
+            "'doc_max' orders docs by best sentence cosine similarity while keeping intra-doc sentence order; "
+            "'sentence' sorts all kept sentences globally by descending cosine similarity."
+        ),
+    )
+    parser.add_argument(
+        "--sbert_min_per_doc",
+        type=int,
+        default=1,
+        help="Minimum highest-scoring sentences guaranteed per retrieved doc before global SBERT fill. Default: 1.",
+    )
+    args = parser.parse_args()
+
+    args.mq_version = MQ_VERSION_ALIASES[args.mq_version]
+    for key, value in MQ_VERSION_DEFAULTS[args.mq_version].items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+    if args.mq_version == "consensus_gated":
+        args.mq_gap_only = True
+    return args
 
 
-def load_corpus_and_searcher(dataset_name):
-    """Load corpus, retriever settings, and initialize the searcher."""
+def _resolve_index_dir(settings, index_dir_override=None):
+    """Resolve the Lucene index directory, handling moved/cached paths cleanly."""
+    if index_dir_override:
+        return index_dir_override
+
+    saved_index_dir = settings.get("index_dir")
+    if saved_index_dir and os.path.exists(saved_index_dir):
+        return saved_index_dir
+
+    if saved_index_dir:
+        fallback = os.path.join("bm25_search", "pyserini_index", os.path.basename(saved_index_dir))
+        if os.path.exists(fallback):
+            return fallback
+
+    return saved_index_dir
+
+
+def load_corpus_and_searcher(dataset_name, use_sqlite_corpus=False, corpus_sqlite_path=None, index_dir=None):
+    """Load corpus (pickle or low-RAM SQLite), retriever settings, and initialize the searcher."""
     corpus_path, settings_path = get_bm25_resource_paths(dataset_name)
 
-    with open(corpus_path, "rb") as f:
-        loaded_corpus = pickle.load(f)
     with open(settings_path, "rb") as f:
         settings = pickle.load(f)
 
-    searcher_obj = SimpleSearcher(settings["index_dir"])
+    default_sqlite_path = os.path.splitext(corpus_path)[0] + ".sqlite"
+    candidate_sqlite = corpus_sqlite_path or settings.get("corpus_sqlite") or default_sqlite_path
+    if candidate_sqlite and not os.path.exists(candidate_sqlite) and os.path.exists(default_sqlite_path):
+        candidate_sqlite = default_sqlite_path
+
+    if use_sqlite_corpus or corpus_sqlite_path or (not os.path.exists(corpus_path) and os.path.exists(candidate_sqlite)):
+        print(f"[INFO] Loading low-RAM SQLite corpus from {candidate_sqlite}")
+        loaded_corpus = SQLiteCorpus(candidate_sqlite)
+    else:
+        with open(corpus_path, "rb") as f:
+            loaded_corpus = pickle.load(f)
+
+    resolved_index_dir = _resolve_index_dir(settings, index_dir_override=index_dir)
+    searcher_obj = SimpleSearcher(resolved_index_dir)
     searcher_obj.set_bm25(settings.get("k1", 0.9), settings.get("b", 0.4))
     return loaded_corpus, searcher_obj
 
 
-def load_reasoner_and_gate(args):
-    """Load the main reasoner and the sufficiency gate."""
-    from peft import PeftModel
-    from transformers import (
-        AutoModelForCausalLM,
-        AutoTokenizer,
-        BitsAndBytesConfig,
-    )
+def _build_4bit_config(compute_dtype):
+    from transformers import BitsAndBytesConfig
 
-    global MODEL
-
-    compute_dtype = torch.float16
-
-    quantization_config = BitsAndBytesConfig(
+    return BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=compute_dtype,
     )
 
+
+def load_reasoner_and_gate(args):
+    """Load the main reasoner and the sufficiency gate (4-bit NF4 by default for Colab compatibility)."""
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    global MODEL
+
+    use_reasoner_4bit = bool(args.reasoner_4bit) and (not bool(args.no_4bit))
+    use_gate_4bit = bool(args.gate_4bit) and (not bool(args.no_4bit))
+
+    compute_dtype = (
+        torch.bfloat16
+        if (not use_reasoner_4bit and not use_gate_4bit and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    quantization_config = (
+        _build_4bit_config(compute_dtype)
+        if (use_reasoner_4bit or use_gate_4bit)
+        else None
+    )
+
     if args.gpt:
-        if not os.getenv("CHATANYWHERE_API_KEY"):
-            raise ValueError("CHATANYWHERE_API_KEY not set.")
+        if not (os.getenv("OPENAI_API_KEY") or os.getenv("CHATANYWHERE_API_KEY")):
+            raise ValueError("OPENAI_API_KEY (or CHATANYWHERE_API_KEY) not set.")
 
         MODEL = "gpt-4o-mini"
         loaded_tokenizer = None
@@ -894,19 +1441,25 @@ def load_reasoner_and_gate(args):
             model_id,
             padding_side="left",
         )
-
         if loaded_tokenizer.pad_token is None:
             loaded_tokenizer.pad_token = loaded_tokenizer.eos_token
 
-        print("[INFO] Loading 4-bit Answer Reasoner...")
-
-        loaded_model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            quantization_config=quantization_config,
-            torch_dtype=compute_dtype,
-            low_cpu_mem_usage=True,
-            device_map="auto",
-        )
+        if use_reasoner_4bit:
+            print(f"[INFO] Loading 4-bit Answer Reasoner from {model_id}...")
+            loaded_model = AutoModelForCausalLM.from_pretrained(
+                model_id,
+                quantization_config=quantization_config,
+                torch_dtype=compute_dtype,
+                low_cpu_mem_usage=True,
+                device_map="auto",
+            )
+        else:
+            loaded_model = AutoModelForCausalLM.from_pretrained(
+                model_id,
+                torch_dtype=compute_dtype,
+                low_cpu_mem_usage=True,
+                device_map="auto",
+            )
 
         loaded_model.config.pad_token_id = loaded_tokenizer.pad_token_id
 
@@ -914,24 +1467,37 @@ def load_reasoner_and_gate(args):
     if not suff_base_path:
         raise ValueError("SUFF_BASE_PATH not set.")
 
-    loaded_gate_tokenizer = AutoTokenizer.from_pretrained(
-        suff_base_path,
-        padding_side="left",
-        use_fast=False,
-    )
+    try:
+        loaded_gate_tokenizer = AutoTokenizer.from_pretrained(
+            suff_base_path,
+            padding_side="left",
+            use_fast=True,
+        )
+    except Exception:
+        loaded_gate_tokenizer = AutoTokenizer.from_pretrained(
+            suff_base_path,
+            padding_side="left",
+            use_fast=False,
+        )
 
     if loaded_gate_tokenizer.pad_token is None:
         loaded_gate_tokenizer.pad_token = loaded_gate_tokenizer.eos_token
 
-    print("[INFO] Loading 4-bit S2G-Judge...")
-
-    gate_base_model = AutoModelForCausalLM.from_pretrained(
-        suff_base_path,
-        quantization_config=quantization_config,
-        torch_dtype=compute_dtype,
-        low_cpu_mem_usage=True,
-        device_map="auto",
-    )
+    if use_gate_4bit:
+        print(f"[INFO] Loading 4-bit S2G-Judge from {suff_base_path}...")
+        gate_base_model = AutoModelForCausalLM.from_pretrained(
+            suff_base_path,
+            quantization_config=quantization_config,
+            torch_dtype=compute_dtype,
+            low_cpu_mem_usage=True,
+            device_map="auto",
+        )
+    else:
+        gate_base_model = AutoModelForCausalLM.from_pretrained(
+            suff_base_path,
+            torch_dtype=compute_dtype,
+            low_cpu_mem_usage=True,
+        )
 
     suff_lora_path = os.getenv("SUFF_LORA_PATH")
     if not suff_lora_path:
@@ -947,10 +1513,22 @@ def load_reasoner_and_gate(args):
 
     loaded_gate_model.config.pad_token_id = loaded_gate_tokenizer.pad_token_id
 
-    if args.gpt:
-        loaded_gate_model = accelerator.prepare(loaded_gate_model)
+    if args.gpt or use_reasoner_4bit:
+        if not use_gate_4bit:
+            loaded_gate_model = accelerator.prepare(loaded_gate_model)
+        if loaded_model is not None:
+            loaded_model.eval()
     else:
+        if use_gate_4bit:
+            loaded_model = accelerator.prepare(loaded_model)
+        else:
+            loaded_model, loaded_gate_model = accelerator.prepare(loaded_model, loaded_gate_model)
         loaded_model.eval()
+
+    if loaded_model is not None and getattr(loaded_model, "generation_config", None) is not None:
+        loaded_model.generation_config.max_length = None
+    if getattr(loaded_gate_model, "generation_config", None) is not None:
+        loaded_gate_model.generation_config.max_length = None
 
     loaded_gate_model.eval()
 
@@ -985,8 +1563,15 @@ def main():
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    corpus, searcher = load_corpus_and_searcher(args.dataset_name)
+    corpus, searcher = load_corpus_and_searcher(
+        args.dataset_name,
+        use_sqlite_corpus=args.use_sqlite_corpus,
+        corpus_sqlite_path=args.corpus_sqlite_path,
+        index_dir=args.index_dir,
+    )
     tokenizer, model, gate_tokenizer, gate_model = load_reasoner_and_gate(args)
+    if args.use_sbert_sent_filter:
+        get_sbert_encoder(args.sbert_model)
 
     run_system(
         input_file=args.input_path,
@@ -1001,6 +1586,24 @@ def main():
         remove_repeat_docs=args.remove_repeat_docs,
         start_index=args.start_index,
         end_index=args.end_index,
+        resume=args.resume,
+        backup_output_path=args.backup_output_path,
+        use_multiquery_rrf=args.use_multiquery_rrf,
+        multiquery_mode=args.multiquery_mode,
+        max_queries=args.max_queries,
+        rrf_k=args.rrf_k,
+        rrf_candidate_k=args.rrf_candidate_k,
+        mq_version=args.mq_version,
+        rrf_anchor_weight=args.rrf_anchor_weight,
+        rrf_anchor_protect=args.rrf_anchor_protect,
+        mq_gap_only=args.mq_gap_only,
+        rrf_title_rescore=args.rrf_title_rescore,
+        mq_abbrev_expand=args.mq_abbrev_expand,
+        use_sbert_sent_filter=args.use_sbert_sent_filter,
+        sbert_model=args.sbert_model,
+        sbert_top_sentences=args.sbert_top_sentences,
+        sbert_order=args.sbert_order,
+        sbert_min_per_doc=args.sbert_min_per_doc,
     )
 
 

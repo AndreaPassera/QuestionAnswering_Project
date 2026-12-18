@@ -1,27 +1,43 @@
+import argparse
 import csv
+import itertools
 import json
 import os
-
-from datasets import load_dataset
 
 OUTPUT_DIR = "data/original"
 TRAIN_OUTPUT_CSV = os.path.join(OUTPUT_DIR, "triviaqa_train.csv")
 DEV_OUTPUT_CSV = os.path.join(OUTPUT_DIR, "triviaqa_dev.csv")
 TRAIN_SPLIT = "train[0:10000]"
+TRAIN_LIMIT = 10000
 DEV_SPLIT = "validation"
 
 
-def load_splits():
-    """Load the TriviaQA train subset and validation split."""
-    train_dataset = load_dataset(
-        "mandarjoshi/trivia_qa",
-        "rc.wikipedia",
-        split=TRAIN_SPLIT,
-    )
+def load_splits(dev_only=False, streaming=False):
+    """Load the TriviaQA train subset (optional) and validation split."""
+    from datasets import load_dataset
+
+    train_dataset = None
+    if not dev_only:
+        if streaming:
+            train_stream = load_dataset(
+                "mandarjoshi/trivia_qa",
+                "rc.wikipedia",
+                split="train",
+                streaming=True,
+            )
+            train_dataset = itertools.islice(train_stream, TRAIN_LIMIT)
+        else:
+            train_dataset = load_dataset(
+                "mandarjoshi/trivia_qa",
+                "rc.wikipedia",
+                split=TRAIN_SPLIT,
+            )
+
     dev_dataset = load_dataset(
         "mandarjoshi/trivia_qa",
         "rc.wikipedia",
         split=DEV_SPLIT,
+        streaming=streaming,
     )
     return train_dataset, dev_dataset
 
@@ -73,7 +89,7 @@ def extract_answer(entry):
     return ""
 
 
-def build_row(entry):
+def build_row(entry, omit_doc_texts=False):
     """Convert one TriviaQA example into a CSV row."""
     qid = entry.get("question_id") or ""
     question = entry.get("question", "")
@@ -101,6 +117,10 @@ def build_row(entry):
         distractor_docs.append(title)
         distractor_doc_texts.append(text)
 
+    if omit_doc_texts:
+        doc_texts = []
+        distractor_doc_texts = []
+
     supporting_facts = []
 
     return [
@@ -115,8 +135,9 @@ def build_row(entry):
     ]
 
 
-def save_split_to_csv(data_split, output_file):
+def save_split_to_csv(data_split, output_file, omit_doc_texts=False):
     """Write one dataset split to CSV."""
+    count = 0
     with open(output_file, "w", newline="", encoding="utf-8") as csvfile:
         writer = csv.writer(csvfile)
         writer.writerow(
@@ -133,19 +154,43 @@ def save_split_to_csv(data_split, output_file):
         )
 
         for entry in data_split:
-            writer.writerow(build_row(entry))
+            writer.writerow(build_row(entry, omit_doc_texts=omit_doc_texts))
+            count += 1
+    return count
 
 
 def main():
-    train_dataset, dev_dataset = load_splits()
+    parser = argparse.ArgumentParser(description="Prepare TriviaQA CSV splits for S2G-RAG.")
+    parser.add_argument(
+        "--dev-only",
+        action="store_true",
+        default=False,
+        help="Only export the validation split (triviaqa_dev.csv) without loading train.",
+    )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        default=False,
+        help="Stream splits from HuggingFace without caching the full rc.wikipedia archive on disk.",
+    )
+    parser.add_argument(
+        "--omit-doc-texts",
+        action="store_true",
+        default=False,
+        help="Leave SupportingTexts/DistractorDocTexts empty (not needed by inference_bm25.py) to keep the CSV compact.",
+    )
+    args = parser.parse_args()
+
+    train_dataset, dev_dataset = load_splits(dev_only=args.dev_only, streaming=args.streaming)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    save_split_to_csv(train_dataset, TRAIN_OUTPUT_CSV)
-    save_split_to_csv(dev_dataset, DEV_OUTPUT_CSV)
+    if train_dataset is not None:
+        n_train = save_split_to_csv(train_dataset, TRAIN_OUTPUT_CSV, omit_doc_texts=args.omit_doc_texts)
+        print(f"Train data saved to {TRAIN_OUTPUT_CSV} ({n_train} rows)")
 
-    print(f"Train data saved to {TRAIN_OUTPUT_CSV}")
-    print(f"Dev data saved to {DEV_OUTPUT_CSV}")
+    n_dev = save_split_to_csv(dev_dataset, DEV_OUTPUT_CSV, omit_doc_texts=args.omit_doc_texts)
+    print(f"Dev data saved to {DEV_OUTPUT_CSV} ({n_dev} rows)")
 
 
 if __name__ == "__main__":
