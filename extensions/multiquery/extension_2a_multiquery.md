@@ -8,7 +8,7 @@ This document explains the motivation behind each implementation step, what the 
 
 All additions were developed on branch `multiquery-rrf` starting from `origin/main`:
 
-- `inference/inference_bm25.py` keeps **4-bit NF4 quantization enabled by default** for both `Llama-3-8B-Instruct` (Answer Reasoner / Sentence Selector) and `Llama-3.2-3B-Instruct` + LoRA (S2G-Judge), matching `DNLP_project_setup_colab.ipynb` (disable with `--no_4bit` on >= 24 GB GPUs).
+- `inference/inference_bm25.py` is left untouched from `origin/main`; all multi-query inference hooks live in a dedicated script `inference/inference_bm25_multiquery_rrf.py`, which keeps **4-bit NF4 quantization enabled by default** for both `Llama-3-8B-Instruct` (Answer Reasoner / Sentence Selector) and `Llama-3.2-3B-Instruct` + LoRA (S2G-Judge), matching `DNLP_project_setup_colab.ipynb` (disable with `--no_4bit` on >= 24 GB GPUs).
 - Every multi-query flag, post-rescoring flag, sentence filter flag, and the low-RAM SQLite corpus option is **off by default**. Running standard baseline commands reproduces the original single-query pipeline.
 - All three evaluation notebooks and this document live under `extensions/multiquery/`, while the shared retrieval and inference hooks stay in their standard repo paths (`utils/`, `inference/`, `bm25_search/`, `tests/`) so all imports remain valid.
 
@@ -259,6 +259,7 @@ Curated `N = 200` comparison matching Section 10 of `s2g_rag_hotpotqa.ipynb`.
 ### Files added
 | Path | Description |
 |---|---|
+| `inference/inference_bm25_multiquery_rrf.py` | Dedicated multi-query BM25 inference script leaving `inference/inference_bm25.py` untouched from `origin/main`; preserves default 4-bit NF4 loading (with `--no_4bit`), adds opt-in multi-query flags (`--use_multiquery_rrf`, `--mq_version {unweighted,anchor_weighted,consensus_gated}`, `--multiquery_mode {structured,llm,hybrid,dmqr}`, `--max_queries`, `--rrf_k`, `--rrf_candidate_k`, `--rrf_anchor_weight`, `--rrf_anchor_protect`, `--mq_gap_only`, `--rrf_title_rescore`, `--mq_abbrev_expand`), passes `evidence_context_so_far` to the DMQR rewriter, plus SBERT filter flags, `--use_sqlite_corpus`, `--resume`, `--backup_output_path`, `Retrieval Queries` CSV column, and separate latency logging. |
 | `utils/multiquery_rrf.py` | Multi-query generation (`structured`, `llm`, `hybrid`, `dmqr`), RRF strategies (`unweighted`, `anchor_weighted`, `consensus_gated`), evidence-aware adaptive `kwr/cce/par` rewriting with Jaccard diversity filtering, uncovered entity extraction, gap/description cleaning, title rescoring, abbreviation expansion, and batched BM25 search. |
 | `utils/sbert_sentence_filter.py` | Optional SBERT (`all-MiniLM-L6-v2`) sentence-level pre-filter used for the negative ablation. |
 | `utils/corpus_store.py` | `SQLiteCorpus` read-only wrapper and O(1)-RAM streaming builders for HotpotQA, 2WikiMultiHopQA, and TriviaQA. |
@@ -272,7 +273,6 @@ Curated `N = 200` comparison matching Section 10 of `s2g_rag_hotpotqa.ipynb`.
 ### Files modified (all new options off by default)
 | Path | Changes |
 |---|---|
-| `inference/inference_bm25.py` | Preserves default 4-bit NF4 loading from `origin/main` (with `--no_4bit`); adds opt-in multi-query flags (`--use_multiquery_rrf`, `--mq_version {unweighted,anchor_weighted,consensus_gated}`, `--multiquery_mode {structured,llm,hybrid,dmqr}`, `--max_queries`, `--rrf_k`, `--rrf_candidate_k`, `--rrf_anchor_weight`, `--rrf_anchor_protect`, `--mq_gap_only`, `--rrf_title_rescore`, `--mq_abbrev_expand`), passes `evidence_context_so_far` to the DMQR rewriter, plus SBERT filter flags, `--use_sqlite_corpus`, `--resume`, `--backup_output_path`, `Retrieval Queries` CSV column, and separate latency logging. |
 | `bm25_search/fullwiki_resources.py` | Optional `low_ram=True` streaming build + `pyserini.index.lucene` / `pyserini.index` compatibility. |
 | `bm25_search/bm25_init_hotpotqa.py` | Optional `--low-ram` flag (default `False`). |
 | `bm25_search/bm25_init_2wikiqa.py` | Optional `--low-ram` flag (default `False`) streaming splits into `2wiki_corpus.sqlite` + Pyserini JSONL. |
@@ -282,7 +282,7 @@ Curated `N = 200` comparison matching Section 10 of `s2g_rag_hotpotqa.ipynb`.
 ### Reproducible commands
 ```bash
 # Baseline (4-bit default, matches origin/main)
-python inference/inference_bm25.py \
+python inference/inference_bm25_multiquery_rrf.py \
   --experiment_name hotpotqa_baseline \
   --dataset_name hotpotqa \
   --input_path data/original/hotpotqa_dev.csv \
@@ -290,7 +290,7 @@ python inference/inference_bm25.py \
   --max_turns 4 --top_docs 6 --remove_repeat_docs --use_sqlite_corpus
 
 # Best HotpotQA model (DMQR + Consensus Gate + Doc #2 placement)
-python inference/inference_bm25.py \
+python inference/inference_bm25_multiquery_rrf.py \
   --experiment_name hotpotqa_consensus_gated_dmqr_0_200 \
   --dataset_name hotpotqa \
   --input_path data/original/hotpotqa_dev.csv \
@@ -299,7 +299,7 @@ python inference/inference_bm25.py \
   --use_multiquery_rrf --mq_version consensus_gated --multiquery_mode dmqr
 
 # High-recall DMQR variant: Gap-Only Anchor-Protected RRF (DMQR)
-python inference/inference_bm25.py \
+python inference/inference_bm25_multiquery_rrf.py \
   --experiment_name 2wiki_gaponly_dmqr_0_200 \
   --dataset_name 2wikimultihopqa \
   --input_path data/original/2wikimultihopqa_dev.csv \
@@ -310,7 +310,7 @@ python inference/inference_bm25.py \
   --rrf_anchor_weight 2.0 --rrf_anchor_protect 3 --mq_gap_only
 
 # Earlier Hybrid finalist: Gap-Only Anchor-Protected RRF (Hybrid)
-python inference/inference_bm25.py \
+python inference/inference_bm25_multiquery_rrf.py \
   --experiment_name 2wiki_gaponly_anchor_protected_hybrid_0_200 \
   --dataset_name 2wikimultihopqa \
   --input_path data/original/2wikimultihopqa_dev.csv \

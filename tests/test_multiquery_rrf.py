@@ -334,7 +334,7 @@ class TestMultiQueryRRFv2(unittest.TestCase):
     def test_mq_gap_only_cli_flag_and_turn_gating(self):
         import ast
 
-        src = (REPO_ROOT / "inference" / "inference_bm25.py").read_text(encoding="utf-8")
+        src = (REPO_ROOT / "inference" / "inference_bm25_multiquery_rrf.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         ns = {
             "__builtins__": __builtins__,
@@ -351,7 +351,7 @@ class TestMultiQueryRRFv2(unittest.TestCase):
 
         old_argv = sys.argv
         try:
-            sys.argv = ["inference_bm25.py", "--experiment_name", "t", "--dataset_name", "hotpotqa"]
+            sys.argv = ["inference_bm25_multiquery_rrf.py", "--experiment_name", "t", "--dataset_name", "hotpotqa"]
             a_default = ns["parse_args"]()
             self.assertFalse(a_default.mq_gap_only)
             self.assertFalse(a_default.rrf_title_rescore)
@@ -361,7 +361,7 @@ class TestMultiQueryRRFv2(unittest.TestCase):
             self.assertEqual(a_default.sbert_order, "doc_max")
 
             sys.argv = [
-                "inference_bm25.py",
+                "inference_bm25_multiquery_rrf.py",
                 "--experiment_name", "t",
                 "--dataset_name", "hotpotqa",
                 "--use_multiquery_rrf",
@@ -383,7 +383,7 @@ class TestMultiQueryRRFv2(unittest.TestCase):
             self.assertEqual(a_go.mq_version, "anchor_weighted")
 
             sys.argv = [
-                "inference_bm25.py",
+                "inference_bm25_multiquery_rrf.py",
                 "--experiment_name", "t",
                 "--dataset_name", "hotpotqa",
                 "--use_multiquery_rrf",
