@@ -34,6 +34,7 @@ class E5Reranker:
         batch_size: int = 32,
         max_length: int = 512,
         use_fp16: bool = False,
+        enable_cache: bool = True,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(
@@ -50,6 +51,11 @@ class E5Reranker:
         self.use_fp16 = use_fp16
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
+        self.enable_cache = enable_cache
+        self._doc_cache: dict[tuple[str, bool], torch.Tensor] = {}
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         self.model = AutoModel.from_pretrained(self.model_name)
 
@@ -59,6 +65,15 @@ class E5Reranker:
             self.model.to(device=self.device)
 
         self.model.eval()
+
+
+    def clear_cache(self) -> None:
+        """Clear cached document embeddings and reset hit/miss counters."""
+        self._doc_cache.clear()
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+        
 
     @torch.inference_mode()
     def encode(self, texts: Sequence[str]) -> torch.Tensor:
@@ -92,7 +107,61 @@ class E5Reranker:
 
         return torch.cat(chunks, dim=0)
 
-    def score_passages(self, query: str, passages: Sequence[str]) -> list[float]:
+
+    @torch.inference_mode()
+    def _encode_passages_with_cache(
+        self,
+        prefixed_passages: Sequence[str],
+        cache_keys: Optional[Sequence[Optional[tuple[str, bool]]]] = None,
+    ) -> torch.Tensor:
+        """Encode already-prefixed passages into L2-normalized float32 CPU embeddings using the cache."""
+        if isinstance(prefixed_passages, str):
+            raise TypeError(
+                "_encode_passages_with_cache() expects a sequence of strings, not a single str."
+            )
+        if not self.enable_cache or cache_keys is None:
+            return self.encode(prefixed_passages)
+        if len(cache_keys) != len(prefixed_passages):
+            raise ValueError(
+                "cache_keys and prefixed_passages must have the same length."
+            )
+        if len(prefixed_passages) == 0:
+            return torch.empty((0, 0), dtype=torch.float32)
+
+        missing_texts: list[str] = []
+        missing_entries: list[tuple[int, Optional[tuple[str, bool]]]] = []
+        pending_keys: set[tuple[str, bool]] = set()
+
+        for idx, (text, key) in enumerate(zip(prefixed_passages, cache_keys)):
+            if key is None:
+                missing_texts.append(text)
+                missing_entries.append((idx, None))
+            elif key in self._doc_cache:
+                self.cache_hits += 1
+            else:
+                self.cache_misses += 1
+                if key not in pending_keys:
+                    pending_keys.add(key)
+                    missing_texts.append(text)
+                    missing_entries.append((idx, key))
+
+        uncached_embs: dict[int, torch.Tensor] = {}
+        if missing_texts:
+            new_embs = self.encode(missing_texts)
+            for emb, (idx, key) in zip(new_embs, missing_entries):
+                if key is None:
+                    uncached_embs[idx] = emb
+                else:
+                    self._doc_cache[key] = emb.to(torch.float16)
+
+        ordered_embs = [
+            uncached_embs[idx] if key is None else self._doc_cache[key].float()
+            for idx, key in enumerate(cache_keys)
+        ]
+        return torch.stack(ordered_embs, dim=0)
+
+
+    def score_passages(self, query: str, passages: Sequence[str],cache_keys: Optional[Sequence[Optional[tuple[str, bool]]]] = None,) -> list[float]:
         """Compute cosine similarities between one raw query and N document strings."""
         if isinstance(passages, str):
             raise TypeError(
@@ -105,9 +174,10 @@ class E5Reranker:
         prefixed_passages = [build_e5_passage_text(p) for p in passages]
 
         query_emb = self.encode([prefixed_query])
-        passage_embs = self.encode(prefixed_passages)
+        passage_embs = self._encode_passages_with_cache(prefixed_passages, cache_keys)
 
         return (passage_embs @ query_emb.squeeze(0)).tolist()
+
 
     def rerank(
         self,
@@ -120,6 +190,7 @@ class E5Reranker:
         title_key: str = "title",
         text_key: str = "text",
         score_key: str = "score",
+        doc_id_key: str = "doc_id",
         use_kirag_format: bool = True,
     ) -> list[dict[str, Any]]:
         """Rerank generic candidate dicts using E5 embeddings and hybrid scoring."""
@@ -142,7 +213,16 @@ class E5Reranker:
             float(c[score_key]) if c.get(score_key) is not None else 0.0
             for c in candidates
         ]
-        e5_scores = self.score_passages(query, passages)
+
+        cache_keys = [
+            (str(c[doc_id_key]), use_kirag_format)
+            if c.get(doc_id_key) is not None
+            else None
+            for c in candidates
+        ]
+
+        e5_scores = self.score_passages(query, passages, cache_keys=cache_keys)
+
         hybrid_scores = compute_hybrid_scores(
             bm25_scores,
             e5_scores,

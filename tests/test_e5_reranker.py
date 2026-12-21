@@ -431,3 +431,221 @@ def test_rerank_scoring_modes_and_top_k_slicing(patched_reranker) -> None:
     # top_k larger than candidate count returns all candidates cleanly
     res_large_k = reranker.rerank("alpha", candidates, top_k=10)
     assert len(res_large_k) == 3
+
+
+# ---------------------------------------------------------------------------
+# 6. Embedding cache (doc_id + use_kirag_format)
+# ---------------------------------------------------------------------------
+
+def test_cache_full_hit_and_fp16_storage(patched_reranker) -> None:
+    reranker, fake_tok, fake_mod = patched_reranker(
+        batch_size=32, enable_cache=True
+    )
+    candidates = [
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 2.0},
+        {"doc_id": "d2", "title": "gamma", "text": "gamma", "score": 1.0},
+    ]
+
+    # First call: encodes query + both passages
+    res1 = reranker.rerank("alpha", candidates, scoring_mode="e5_only")
+    assert fake_mod.forward_calls == 2
+    assert reranker.cache_hits == 0
+    assert reranker.cache_misses == 2
+
+    for doc_id in ("d1", "d2"):
+        cached = reranker._doc_cache[(doc_id, True)]
+        assert cached.dtype == torch.float16
+        assert cached.device.type == "cpu"
+        assert cached.shape == (4,)
+
+    # Second call with same query: only query is encoded, scores are bit-identical
+    fake_tok.calls.clear()
+    fake_mod.forward_calls = 0
+    res2 = reranker.rerank("alpha", candidates, scoring_mode="e5_only")
+    assert fake_mod.forward_calls == 1
+    assert len(fake_tok.calls) == 1
+    assert fake_tok.calls[0]["texts"] == ["query: alpha"]
+    assert reranker.cache_hits == 2
+    assert reranker.cache_misses == 2
+    assert [r["e5_score"] for r in res2] == [r["e5_score"] for r in res1]
+
+    # Third call with a different query: passages still come from cache
+    fake_tok.calls.clear()
+    fake_mod.forward_calls = 0
+    res3 = reranker.rerank("gamma", candidates, scoring_mode="e5_only")
+    assert fake_mod.forward_calls == 1
+    assert [r["doc_id"] for r in res3] == ["d2", "d1"]
+    assert reranker.cache_hits == 4
+    assert reranker.cache_misses == 2
+
+
+def test_cache_partial_hit_encodes_only_missing_and_preserves_order(
+    patched_reranker,
+) -> None:
+    reranker, fake_tok, fake_mod = patched_reranker(enable_cache=True)
+    initial = [
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 1.0},
+        {"doc_id": "d2", "title": "gamma", "text": "gamma", "score": 1.0},
+    ]
+    reranker.rerank("alpha", initial, scoring_mode="e5_only")
+
+    fake_tok.calls.clear()
+    fake_mod.forward_calls = 0
+    mixed = [
+        {"doc_id": "d3", "title": "beta", "text": "beta", "score": 1.0},
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 1.0},
+        {"doc_id": "d4", "title": "delta", "text": "delta", "score": 1.0},
+    ]
+    res = reranker.rerank("alpha", mixed, scoring_mode="e5_only")
+
+    assert fake_mod.forward_calls == 2
+    assert fake_tok.calls[0]["texts"] == ["query: alpha"]
+    assert fake_tok.calls[1]["texts"] == [
+        "passage: title: beta, context: beta",
+        "passage: title: delta, context: delta",
+    ]
+    assert reranker.cache_hits == 1
+    assert reranker.cache_misses == 4
+    assert [r["doc_id"] for r in res] == ["d1", "d3", "d4"]
+    assert res[0]["orig_rank"] == 2
+    assert res[0]["e5_score"] == pytest.approx(1.0, abs=1e-5)
+
+
+def test_cache_separates_kirag_format_flag(patched_reranker) -> None:
+    reranker, _, _ = patched_reranker(enable_cache=True)
+    candidates = [
+        {"doc_id": "d1", "title": "alpha", "text": "gamma", "score": 1.0},
+    ]
+
+    res_kirag = reranker.rerank(
+        "alpha", candidates, scoring_mode="e5_only", use_kirag_format=True
+    )
+    res_raw = reranker.rerank(
+        "alpha", candidates, scoring_mode="e5_only", use_kirag_format=False
+    )
+
+    assert ("d1", True) in reranker._doc_cache
+    assert ("d1", False) in reranker._doc_cache
+    assert reranker.cache_hits == 0
+    assert reranker.cache_misses == 2
+    assert res_kirag[0]["e5_score"] == pytest.approx(0.5**0.5, abs=1e-3)
+    assert res_raw[0]["e5_score"] == pytest.approx(0.0, abs=1e-5)
+
+
+def test_cache_deduplicates_duplicate_doc_ids_in_single_batch(
+    patched_reranker,
+) -> None:
+    reranker, fake_tok, _ = patched_reranker(enable_cache=True)
+    candidates = [
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 1.0},
+        {"doc_id": "d2", "title": "gamma", "text": "gamma", "score": 5.0},
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 2.0},
+    ]
+
+    res = reranker.rerank("alpha", candidates, scoring_mode="e5_only")
+
+    # pending_keys encodes d1 only once even though it appears twice in the batch
+    assert fake_tok.calls[1]["texts"] == [
+        "passage: title: alpha, context: alpha",
+        "passage: title: gamma, context: gamma",
+    ]
+    assert len(reranker._doc_cache) == 2
+    assert reranker.cache_hits == 0
+    # Note: cache_misses counts each lookup against _doc_cache (d1, d2, d1 -> 3)
+    assert reranker.cache_misses == 3
+    assert [r["doc_id"] for r in res] == ["d1", "d1", "d2"]
+    assert res[0]["e5_score"] == pytest.approx(1.0, abs=1e-5)
+    assert res[1]["e5_score"] == pytest.approx(1.0, abs=1e-5)
+    assert res[2]["e5_score"] == pytest.approx(0.0, abs=1e-5)
+
+
+def test_cache_fallback_for_missing_doc_id_and_custom_key(
+    patched_reranker,
+) -> None:
+    reranker, fake_tok, _ = patched_reranker(enable_cache=True)
+    candidates = [
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 1.0},
+        {"title": "beta", "text": "beta", "score": 1.0},
+        {"doc_id": None, "title": "gamma", "text": "gamma", "score": 1.0},
+    ]
+
+    reranker.rerank("alpha", candidates)
+    assert len(reranker._doc_cache) == 1
+    assert reranker.cache_hits == 0
+    assert reranker.cache_misses == 1
+
+    fake_tok.calls.clear()
+    reranker.rerank("alpha", candidates)
+    # Only candidates without doc_id are re-encoded
+    assert fake_tok.calls[1]["texts"] == [
+        "passage: title: beta, context: beta",
+        "passage: title: gamma, context: gamma",
+    ]
+    assert reranker.cache_hits == 1
+    assert reranker.cache_misses == 1
+
+    reranker.clear_cache()
+    custom_candidates = [
+        {"custom_id": "c1", "title": "delta", "text": "delta", "score": 1.0},
+    ]
+    reranker.rerank("delta", custom_candidates, doc_id_key="custom_id")
+    assert ("c1", True) in reranker._doc_cache
+
+
+def test_cache_disabled_skips_storage_and_always_reencodes(
+    patched_reranker,
+) -> None:
+    reranker, _, fake_mod = patched_reranker(enable_cache=False)
+    candidates = [
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 1.0},
+    ]
+
+    reranker.rerank("alpha", candidates)
+    fake_mod.forward_calls = 0
+    reranker.rerank("alpha", candidates)
+
+    assert fake_mod.forward_calls == 2
+    assert reranker._doc_cache == {}
+    assert reranker.cache_hits == 0
+    assert reranker.cache_misses == 0
+
+
+def test_cache_clear_resets_store_and_counters(patched_reranker) -> None:
+    reranker, _, fake_mod = patched_reranker(enable_cache=True)
+    candidates = [
+        {"doc_id": "d1", "title": "alpha", "text": "alpha", "score": 1.0},
+    ]
+
+    reranker.rerank("alpha", candidates)
+    reranker.rerank("alpha", candidates)
+    assert len(reranker._doc_cache) == 1
+    assert reranker.cache_hits == 1
+    assert reranker.cache_misses == 1
+
+    reranker.clear_cache()
+    assert reranker._doc_cache == {}
+    assert reranker.cache_hits == 0
+    assert reranker.cache_misses == 0
+
+    fake_mod.forward_calls = 0
+    reranker.rerank("alpha", candidates)
+    assert fake_mod.forward_calls == 2
+    assert reranker.cache_hits == 0
+    assert reranker.cache_misses == 1
+
+
+def test_encode_passages_with_cache_edge_cases(patched_reranker) -> None:
+    reranker, _, fake_mod = patched_reranker(enable_cache=True)
+
+    with pytest.raises(TypeError, match="sequence of strings"):
+        reranker._encode_passages_with_cache("passage: alpha", [("d1", True)])
+
+    with pytest.raises(ValueError, match="same length"):
+        reranker._encode_passages_with_cache(
+            ["passage: alpha", "passage: beta"], [("d1", True)]
+        )
+
+    empty = reranker._encode_passages_with_cache([], [])
+    assert empty.shape == (0, 0)
+    assert empty.dtype == torch.float32
+    assert fake_mod.forward_calls == 0
