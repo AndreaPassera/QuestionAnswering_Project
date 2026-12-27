@@ -83,6 +83,14 @@ NOVELTY_COLUMNS = [
     "Evidence Empty",        # True if selector returned nothing
 ]
 
+ADAPTIVE_CFG = {
+    "high_r4": 0.8125,       # novelty after round 4 above this -> allow round 5
+    "very_high_r5": 0.865,   # novelty after round 5 above this -> allow round 6
+    "low_r2": 0.72,          # novelty after round 2 below this = "low"
+    "low_r3": 0.64,          # novelty after round 3 below this = "low"
+    "extra_docs": 1,         # extra docs in the next round after a low round (2 or 3)
+}
+
 # -----------------------------------------------
 
 # -------------- NOVELTY FUNCTIONS --------------
@@ -115,6 +123,33 @@ def save_novelty_to_csv(rows, filename):
         df.to_csv(filename, index=False)
     else:
         df.to_csv(filename, mode="a", header=False, index=False)
+
+
+def adaptive_update(round_no, nov, prev_novs, granted_rounds, cfg):
+    """
+    Decide what happens after retrieval round `round_no` (1-based) with evidence novelty `nov`.
+    prev_novs = novelties of earlier rounds (prev_novs[0] = round 1).
+    Returns (new_granted_rounds, extra_docs_for_next_round). granted_rounds = allowed number of retrieval rounds.
+    """
+    new_granted_rounds = granted_rounds
+    extra = 0
+
+    if round_no == 2 and nov < cfg["low_r2"]:
+        extra = cfg["extra_docs"]
+
+    elif round_no == 3 and nov < cfg["low_r3"]:
+        if prev_novs[1] < cfg["low_r2"]:
+            new_granted_rounds = min(granted_rounds, 3)
+        else:
+            extra = cfg["extra_docs"]
+
+    elif round_no == 4 and nov > cfg["high_r4"]:
+        new_granted_rounds = max(granted_rounds, 5)
+
+    elif round_no == 5 and nov > cfg["very_high_r5"]:
+        new_granted_rounds = max(granted_rounds, 6)
+
+    return new_granted_rounds, extra
 
 # -----------------------------------------------
 
@@ -271,7 +306,11 @@ def call_reasoner_batch(
 
 
 def bm25_search_batch(query_texts, all_past_doc_ids, k=2, remove_repeat_docs=True):
-    """Run BM25 search with optional exact-doc de-duplication."""
+    """Run BM25 search with optional exact-doc de-duplication.
+    Adaptive retrieval introduced additional variable:
+     - ks: list of number of docs to retrieve in a particular iteration
+     """
+    ks = k if isinstance(k, list) else [k] * len(query_texts)
     past_doc_id_sets = [set(x) for x in all_past_doc_ids] if remove_repeat_docs else [set() for _ in all_past_doc_ids]
 
     titles_batch = []
@@ -279,7 +318,8 @@ def bm25_search_batch(query_texts, all_past_doc_ids, k=2, remove_repeat_docs=Tru
     doc_ids_batch = []
 
     for query_index, query_text in enumerate(query_texts):
-        hits = searcher.search(str(query_text or "").strip(), k=max(k, 50))
+        k_i = ks[query_index]
+        hits = searcher.search(str(query_text or "").strip(), k=max(k_i, 50))
         filtered_doc_ids = []
         for hit in hits:
             doc_id = hit.docid
@@ -288,7 +328,7 @@ def bm25_search_batch(query_texts, all_past_doc_ids, k=2, remove_repeat_docs=Tru
             if remove_repeat_docs and doc_id in past_doc_id_sets[query_index]:
                 continue
             filtered_doc_ids.append(doc_id)
-            if len(filtered_doc_ids) >= k:
+            if len(filtered_doc_ids) >= k_i:
                 break
 
         top_titles = []
@@ -623,7 +663,18 @@ def main_batch(
     batch_questions=None,
     write_csv=True,
 ):
-    """Run one batched multi-turn RAG loop."""
+    """Run one batched multi-turn RAG loop.
+    Adaptive retrieval introduced additional variables:
+    - novelty_rows: to store novelty results
+    - granted_rounds: allowed retrieval rounds per question
+    - extra_k: extra docs for the next retrieval
+    - novelty_hist: history of novelty results
+    - hard_limit: general max number of rounds
+    - raw_novelty: novelty of the raw retrieved documents compared to previously retrieved raw documents
+    - nov: evidence novelty (share of unique tokens in the newly selected evidence that were not in the evidence context so far (0-1))
+    - n_new: number of those new unique tokens
+    - n_tot: number of unique (non-stopword) tokens in the newly selected evidence
+    """
     if batch_questions is None:
         batch_questions = [""] * len(task_contents)
 
@@ -633,9 +684,14 @@ def main_batch(
     all_past_doc_ids = [[] for _ in task_contents]
     evidence_context_so_far = [""] * len(task_contents)
     raw_retrieved_concat_so_far = [""] * len(task_contents)
-    novelty_rows = [] # NOVELTY PART
 
-    while turn <= max_turns and task_contents: # TODO: more / less iterations 1
+    novelty_rows = []
+    extra_k = [0] * len(task_contents)
+    novelty_hist = [[] for _ in task_contents]
+    granted_rounds = [4] * len(task_contents) if max_turns == 'adaptive' else [max_turns] * len(task_contents)
+    hard_limit = 6 if max_turns == 'adaptive' else max_turns
+
+    while turn <= hard_limit and task_contents:
         verdicts, missing_facts_list = call_suff_gate_batch(
             batch_questions,
             evidence_context_so_far,
@@ -648,8 +704,8 @@ def main_batch(
                 verdicts[i] = False
                 missing_facts_list[i] = []
 
-        done_idx = [i for i, verdict in enumerate(verdicts) if verdict or turn == max_turns] # TODO: more / less iterations 2
-        need_retrieve_idx = [i for i, verdict in enumerate(verdicts) if (not verdict) and turn < max_turns]
+        done_idx = [i for i, verdict in enumerate(verdicts) if verdict or turn >= granted_rounds[i]]
+        need_retrieve_idx = [i for i, verdict in enumerate(verdicts) if (not verdict) and turn < granted_rounds[i]]
 
         if need_retrieve_idx:
             sub_queries = [
@@ -665,11 +721,11 @@ def main_batch(
             sub_titles, sub_texts, sub_doc_ids = bm25_search_batch(
                 sub_queries,
                 sub_past_doc_ids,
-                k=top_docs,
+                k=[top_docs + extra_k[i] for i in need_retrieve_idx],
                 remove_repeat_docs=remove_repeat_docs,
             )
 
-            raw_novelty = {} # NOVELTY PART
+            raw_novelty = {}
 
             for local_index, global_index in enumerate(need_retrieve_idx):
                 for doc_id, title in zip(sub_doc_ids[local_index], sub_titles[local_index]):
@@ -683,14 +739,13 @@ def main_batch(
                     raw_novelty[global_index] = 0.0
                     continue
 
-                # NOVELTY PART
                 if max_turns != "adaptive":
                     raw_novelty[global_index], _, _ = compute_novelty(new_raw, raw_retrieved_concat_so_far[global_index])
 
-                    if raw_retrieved_concat_so_far[global_index]:
-                        raw_retrieved_concat_so_far[global_index] += "\n\n---\n\n" + new_raw
-                    else:
-                        raw_retrieved_concat_so_far[global_index] = new_raw
+                if raw_retrieved_concat_so_far[global_index]:
+                    raw_retrieved_concat_so_far[global_index] += "\n\n---\n\n" + new_raw
+                else:
+                    raw_retrieved_concat_so_far[global_index] = new_raw
 
             sub_evidence_ids = concat_and_pick_sentences_batch(
                 questions=[batch_questions[i] for i in need_retrieve_idx],
@@ -710,10 +765,10 @@ def main_batch(
                     sub_evidence_ids[local_index],
                 )
 
-                # NOVELTY PART BLOCK
+                # novelty of the new evidence vs everything collected so far
+                nov, n_new, n_tot = compute_novelty(merged, evidence_context_so_far[global_index])
+
                 if max_turns != "adaptive":
-                    # novelty of the new evidence vs. everything collected so far
-                    nov, n_new, n_tot = compute_novelty(merged, evidence_context_so_far[global_index])
                     novelty_rows.append(
                         {
                             "ID": ids[global_index],
@@ -725,6 +780,12 @@ def main_batch(
                             "Evidence Empty": not merged.strip(),
                         }
                     )
+
+                else:
+                    granted_rounds[global_index], extra_k[global_index] = adaptive_update(
+                        turn + 1, nov, novelty_hist[global_index], granted_rounds[global_index], ADAPTIVE_CFG
+                    )
+                    novelty_hist[global_index].append(nov)
 
                 evidence_context_so_far[global_index] = append_evidence_context(
                     evidence_context_so_far[global_index],
@@ -805,6 +866,10 @@ def main_batch(
         raw_retrieved_concat_so_far = [raw_retrieved_concat_so_far[i] for i in need_retrieve_idx]
         turn += 1
 
+        granted_rounds = [granted_rounds[i] for i in need_retrieve_idx]
+        extra_k = [extra_k[i] for i in need_retrieve_idx]
+        novelty_hist = [novelty_hist[i] for i in need_retrieve_idx]
+
     if write_csv and checkpoint_file:
         save_results_to_csv(pd.DataFrame(results, columns=CSV_COLUMNS), checkpoint_file)
 
@@ -870,7 +935,6 @@ def run_system(
         if batch_results:
             save_results_to_csv(pd.DataFrame(batch_results, columns=CSV_COLUMNS), output_file)
 
-        # NOVELTY PART BLOCK
         if max_turns != 'adaptive':
             novelty_file = output_file.replace(".csv", "_novelty.csv")
             save_novelty_to_csv(batch_novelty, novelty_file)
@@ -903,12 +967,10 @@ def run_system(
 
     print("Generation complete.")
 
-    # NOVELTY PART BLOCK
     if max_turns != "adaptive":
         novelty_file = output_file.replace(".csv", "_novelty.csv")
         if os.path.exists(novelty_file):
             nov_df = pd.read_csv(novelty_file)
-            # skip turn 1 in your analysis: context is empty there, so novelty is 1.0 by definition
             per_turn = nov_df.groupby("Turn")[["Novelty Evidence", "Novelty Raw"]].mean()
             per_turn["n_examples"] = nov_df.groupby("Turn").size()
             print(per_turn)
