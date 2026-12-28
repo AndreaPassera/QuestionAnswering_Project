@@ -996,7 +996,7 @@ def parse_args():
     parser.add_argument("--start_index", type=int, default=0)
     parser.add_argument("--end_index", type=int, default=5000)
     parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--max_turns", type=int, default=4)
+    parser.add_argument("--max_turns", default=4)
     parser.add_argument("--question_type", type=str, choices=["MCQ", "OEQ", "MATH"], default="OEQ")
     parser.add_argument("--gpt", action="store_true", default=False)
     parser.add_argument("--top_docs", type=int, default=6)
